@@ -293,6 +293,26 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_quota_group_windows_do_not_trigger_codex_weekly_redemption() {
+        let now = 2000;
+        for key in ["antigravity:claude:604800s", "gemini:604800s"] {
+            let facts = quota(key, 604800, 100.0, 1001, 200000);
+            assert!(account_weekly(&facts).is_none());
+            assert!(!exhausted(&facts, now));
+
+            let mut recovered = quota(key, 604800, 10.0, 1001, 200000);
+            recovered.windows[0].used_percent = Some(0.0);
+            let mut state = AccountState {
+                awaiting_recovery: true,
+                last_attempt_at_ms: Some(1000),
+                ..Default::default()
+            };
+            state.note_recovery(&recovered);
+            assert!(state.awaiting_recovery);
+        }
+    }
+
+    #[test]
     fn picks_earliest_unexpired_weekly_card() {
         let card = |id: &str, expiry: &str, title: &str, status: &str| Card {
             id: id.into(),

@@ -28,7 +28,7 @@ try {
   await page.locator('button[aria-label="导出筛选账号"]:not([disabled])').waitFor()
   assert.equal(await page.getByRole('button', { name: '上一页', exact: true }).isDisabled(), true)
   assert.equal(await page.getByRole('button', { name: '下一页', exact: true }).isEnabled(), true)
-  await page.getByText('10 条/页', { exact: true }).waitFor()
+  await page.getByRole('combobox', { name: '每页条数', exact: true }).getByText('10 条/页', { exact: true }).waitFor()
   const headers = await page.getByRole('columnheader').allTextContents()
   assert.ok(headers.indexOf('周预估金额') === headers.indexOf('周限') + 1)
   assert.ok(headers.indexOf('周限刷新时间') === headers.indexOf('周预估金额') + 1)
@@ -38,7 +38,13 @@ try {
   assert.doesNotMatch(await page.locator('.forecast-cell').allTextContents().then(values => values.join(' ')), /Token|5小时|暂不支持/)
   check('Weekly monetary estimate sits between usage and reset time without five-hour or token output')
   await page.screenshot({ path: `${artifacts}/desktop.png`, fullPage: true })
-  check('UI 0.9.1 retains Chinese pagination, default 10 rows and non-Free account count')
+  check('UI 0.20.0 retains Chinese pagination, default 10 rows and non-Free account count')
+
+  await page.getByRole('button', { name: '检测设置说明', exact: true }).click()
+  await page.getByText('按账号轮转，每批最多一个账号查询上游', { exact: true }).waitFor()
+  await page.keyboard.press('Escape')
+  await page.getByText('按账号轮转，每批最多一个账号查询上游', { exact: true }).waitFor({ state: 'hidden' })
+  check('Settings help popover opens on click with array trigger and closes on Escape')
 
   const firstEmail = await page.locator('.account-name').first().textContent()
   await page.getByRole('button', { name: '下一页', exact: true }).click()
@@ -210,7 +216,7 @@ try {
   for (const { label, legacy, modern } of [
     { label: 'v3.33–v3.36 prefixed', legacy: true, modern: false },
     { label: 'v3.37+ semantic with UI 0.8 tokens', legacy: false, modern: false },
-    { label: 'v3.43+ semantic with UI 0.9.1 materials', legacy: false, modern: true },
+    { label: 'v3.70+ semantic with UI 0.20.0 materials', legacy: false, modern: true },
   ]) {
     await hostPage.goto(productionOrigin)
     await hostPage.getByText('暂无账号', { exact: true }).waitFor()
@@ -251,7 +257,7 @@ try {
     for (const customization of [{}, { seed: { borderRadius: 11, fontSize: 15, controlHeight: 36 }, component: { cardBorderRadius: 22 } }]) {
       const plain = createTheme({ scheme, preset: 'default', customization })
       const soft = createTheme({ scheme, preset: 'soft', customization })
-      for (const token of ['border-radius', 'card-border-radius', 'layout-sider-border-radius', 'font-size', 'control-height', 'table-row-height']) assert.equal(soft.tokens[token], plain.tokens[token], token)
+      for (const token of ['border-radius', 'card-border-radius', 'font-size', 'control-height', 'table-row-height']) assert.equal(soft.tokens[token], plain.tokens[token], token)
       assert.equal(soft.tokens['border-radius'], customization.seed ? '11px' : '8px')
       assert.equal(soft.tokens['card-border-radius'], customization.component ? '22px' : '18px')
       assert.notEqual(soft.tokens['card-bg-image'], plain.tokens['card-bg-image'])

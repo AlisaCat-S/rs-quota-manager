@@ -27,32 +27,37 @@ let consumeMode = 'reset', child, buffered, pending, ready, sequence = 99, error
 const schedules = new Map(), residentCallbacks = new Map(), heldResumes = new Map()
 let holdResumes = false, suspensionCount = 0, consumptionCount = 0
 
-// RPC v7 keeps only control fields in metadata. Request context and business
-// JSON precede the raw body, with separate byte lengths (SDK client/frame.rs).
+// RPC v9 keeps only control fields and section lengths in FrameHeader.
+// Hello carries Handshake JSON; Call carries CallContext JSON then params JSON;
+// Callback/Result/Error carry business or fault JSON before the raw body.
 function encode(meta, payload = Buffer.alloc(0)) {
   if (!(payload instanceof Buffer)) payload = Buffer.from(JSON.stringify(payload))
   meta = structuredClone(meta)
-  let request = Buffer.alloc(0), data = Buffer.alloc(0)
-  if (meta.type === 'call' && meta.context.request) {
-    request = Buffer.from(JSON.stringify(meta.context.request))
-    delete meta.context.request
-    meta.request_context_bytes = request.length
-  }
+  let context = Buffer.alloc(0), data = Buffer.alloc(0)
   if (meta.type === 'hello') {
-    data = Buffer.from(JSON.stringify(meta.handshake.configuration))
-    delete meta.handshake.configuration
-  } else if (meta.type === 'call' || meta.type === 'callback') {
+    data = Buffer.from(JSON.stringify(meta.handshake))
+    delete meta.handshake
+  } else if (meta.type === 'call') {
+    context = Buffer.from(JSON.stringify(meta.context))
+    delete meta.context
+    meta.context_bytes = context.length
+    data = Buffer.from(JSON.stringify(meta.params))
+    delete meta.params
+  } else if (meta.type === 'callback') {
     data = Buffer.from(JSON.stringify(meta.params))
     delete meta.params
   } else if (meta.type === 'result') {
     data = Buffer.from(JSON.stringify(meta.result))
     delete meta.result
+  } else if (meta.type === 'error') {
+    data = Buffer.from(JSON.stringify(meta.error))
+    delete meta.error
   }
   if (data.length) meta.data_bytes = data.length
   const json = Buffer.from(JSON.stringify(meta)), header = Buffer.alloc(12)
   assert.ok(json.length <= 65536)
-  header.writeUInt32BE(json.length); header.writeBigUInt64BE(BigInt(request.length + data.length + payload.length), 4)
-  return Buffer.concat([header, json, request, data, payload])
+  header.writeUInt32BE(json.length); header.writeBigUInt64BE(BigInt(context.length + data.length + payload.length), 4)
+  return Buffer.concat([header, json, context, data, payload])
 }
 function send(meta, payload = Buffer.alloc(0)) { child.stdin.write(encode(meta, payload)) }
 function result(id, value = {}, payload = Buffer.alloc(0)) { send({ type: 'result', id, result: value }, payload) }
@@ -137,18 +142,18 @@ function parse() {
     if (buffered.length < total) return
     assert.ok(m > 0 && m <= 65536)
     const meta = JSON.parse(buffered.subarray(12, 12 + m).toString())
-    const contextBytes = meta.request_context_bytes ?? 0, dataBytes = meta.data_bytes ?? 0
+    const contextBytes = meta.context_bytes ?? 0, dataBytes = meta.data_bytes ?? 0
     assert.ok(contextBytes + dataBytes <= p)
-    assert.equal(contextBytes, 0, 'Plugin responses must not contain an entry request snapshot')
-    if (meta.type === 'callback' || meta.type === 'result') {
-      assert.ok(dataBytes > 0, 'RPC v7 requires a business JSON prefix')
-      const field = meta.type === 'callback' ? 'params' : 'result'
-      assert.ok(!(field in meta), 'Business JSON must not leak back into control metadata')
+    assert.equal(contextBytes, 0, 'Plugin frames must not contain a CallContext section')
+    if (meta.type === 'callback' || meta.type === 'result' || meta.type === 'error') {
+      assert.ok(dataBytes > 0, 'RPC v9 requires a business JSON section')
+      const field = meta.type === 'callback' ? 'params' : meta.type
+      assert.ok(!(field in meta), 'Business or fault JSON must not leak back into FrameHeader')
       meta[field] = JSON.parse(buffered.subarray(12 + m + contextBytes, 12 + m + contextBytes + dataBytes).toString())
     } else assert.equal(dataBytes, 0)
     const payload = buffered.subarray(12 + m + contextBytes + dataBytes, total); buffered = buffered.subarray(total)
     if (meta.type === 'ready') {
-      assert.equal(meta.protocol_version, 7)
+      assert.equal(meta.protocol_version, 9)
       assert.equal(meta.incarnation, incarnation)
       assert.deepEqual(meta.call_budgets, {}, 'Use the SDK stage defaults, including maintenance 120s')
       ready.resolve()
@@ -208,7 +213,7 @@ async function start() {
   await Promise.race([ready.promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`Handshake timeout: ${errors}`)), 10000).unref())])
 }
 async function stop() { const exited = new Promise(resolve => child.once('exit', resolve)); send({ type: 'shutdown' }); child.stdin.end(); await exited }
-function hello(protocolVersion = 7, managementVersion = 2) {
+function hello(protocolVersion = 9, managementVersion = 2) {
   return { type: 'hello', handshake: { protocol_version: protocolVersion, artifact_sha256: 'a'.repeat(64), plugin_id: 'personal.quota-manager', instance_id: 'test_instance', generation: 1, incarnation, configuration: {}, contributes: {
     management: { id: 'personal.quota-manager.management', version: managementVersion, stages: ['management'] }, maintenance: { id: 'personal.quota-manager.maintenance', version: 1, stages: ['maintenance'] },
   } } }
@@ -243,17 +248,19 @@ try {
   await start()
   const registrationReply = await call('management.register', {}, Buffer.alloc(0), 'registration')
   const registration = JSON.parse(registrationReply.payload.toString()); assert.equal(registration.pages[0].entry, 'web/index.html'); assert.equal(registration.routes.length, 8)
-  check('SDK RPC v7 handshake, default stage budgets and management v2 registration')
+  check('SDK RPC v9 handshake, default stage budgets and management v2 registration')
   const largeHeaders = [{ name: 'x-test', value: Buffer.from('x'.repeat(70000)).toString('base64') }, { name: 'x-test', value: Buffer.from([0, 128, 255]).toString('base64') }]
   const contextual = await call('management.handle', { method: 'GET', path: 'api/settings', query: '', content_type: null, headers: [] }, Buffer.alloc(0), 'management', { method: 'GET', uri: '/api/plugins/mock/api/settings', http_version: 'HTTP/1.1', headers: largeHeaders, peer_addr: '127.0.0.1:1234', client_ip: '127.0.0.1' })
   assert.equal(JSON.parse(contextual.payload.toString()).value.automatic, false)
-  check('RPC v7 separates large base64 request snapshots from control metadata and JSON body')
+  check('RPC v9 separates full CallContext (including large base64 request snapshots) from frame header and JSON body')
   await rejectsHandshake(2, 2)
   await rejectsHandshake(4, 2)
   await rejectsHandshake(5, 2)
   await rejectsHandshake(6, 2)
+  await rejectsHandshake(7, 2)
+  await rejectsHandshake(8, 2)
   check('Old process protocols are rejected before any host operation')
-  await rejectsHandshake(7, 1)
+  await rejectsHandshake(9, 1)
   check('Obsolete management v1 is rejected before any host operation')
   const settingsRequest = { method: 'GET', path: 'api/settings', query: '', content_type: null, headers: [] }
   holdResumes = true
@@ -268,7 +275,7 @@ try {
   holdResumes = false; authorizeResume(heldId, heldResumes.get(heldId))
   assert.equal(JSON.parse((await held).payload.toString()).value.automatic, false)
   assert.equal(consumptionCount, beforeConsumed + 2)
-  check('RPC v7 pairs suspend/resume epochs and consumes callback results only after Resumed')
+  check('RPC v9 pairs suspend/resume epochs and consumes callback results only after Resumed')
 
   holdResumes = true
   const cancelled = call('management.handle', settingsRequest), cancelledId = sequence
@@ -374,6 +381,16 @@ try {
   assert.equal(cardQueries, beforePeerCards); assert.equal(refreshCalls.length, beforePeerRefresh); assert.equal(posts.length, beforePeerPosts)
   delete accounts[7].authentication_kind; quotas.set('acct_008', quota('acct_008'))
   check('CPR-linked API Key accounts stay visible but cannot enable automation, query cards or redeem')
+  accounts[7].provider_id = 'antigravity'; accounts[7].authentication_kind = 'oauth'; quotas.set('acct_008', quota('acct_008', 100, 'antigravity:claude:604800s'))
+  const beforeAgCards = cardQueries, beforeAgRefresh = refreshCalls.length, beforeAgPosts = posts.length
+  const agPage = await request('api/accounts', undefined, 'cursor=acct_007')
+  assert.equal(agPage.value.accounts[0].account.provider_id, 'antigravity')
+  assert.equal(agPage.value.accounts[0].state.automatic, false)
+  for (const path of ['api/refresh', 'api/consume', 'api/policy']) assert.equal((await request(path, { accountId: 'acct_008', creditId: 'acct_008_early', automatic: true })).status, 400)
+  records.get('scan').value.cursor = 'acct_007'; await scan()
+  assert.equal(cardQueries, beforeAgCards); assert.equal(refreshCalls.length, beforeAgRefresh); assert.equal(posts.length, beforeAgPosts)
+  accounts[7].provider_id = 'openai'; delete accounts[7].authentication_kind; quotas.set('acct_008', quota('acct_008'))
+  check('Antigravity OAuth accounts stay visible but cannot enable automation, query cards or redeem')
   records.get('scan').value.cursor = null; quotas.set('acct_001', quota('acct_001', 100, 'imagegen_premium:604800s'))
   await scan(); assert.equal(posts.length, 0)
   const mixedQuota = quota('acct_001', 25)
@@ -463,7 +480,7 @@ try {
   consumeMode='reset';on=await automatic(true);assert.equal(on.status,200);records.get('account/acct_001').value.awaitingRecovery=false;records.get('account/acct_001').value.lastAttemptAtMs=Date.now()-120000;quotas.set('acct_001',quota('acct_001',100));records.get('scan').value.cursor=null;activeMode='automation_off';const beforeOffDuringRefresh=posts.length;await scan();assert.equal(posts.length,beforeOffDuringRefresh);assert.equal(records.get('settings').value.automatic,false);activeMode='normal'
   check('Master off observed during upstream refresh prevents a pending automatic redemption')
   assert.ok(!reads.includes('host.auth.get')); assert.ok(!reads.includes('host.auth.save')); check('No credentials are read or account settings modified')
-  assert.ok(!reads.includes('host.proxies.list')); assert.ok(!reads.includes('host.http.proxy'))
+  assert.ok(!reads.includes('host.proxies.list')); assert.ok(!reads.includes('host.http.proxy')); assert.ok(!reads.includes('host.backup.create'))
   assert.ok(suspensionCount > 0); assert.ok(consumptionCount > 0)
   assert.equal(schedules.size, 0); assert.equal(residentCallbacks.size, 0)
   await stop(); console.log(JSON.stringify({ passed: passed.length, tests: passed, mockRedemptions: posts.length, productionRequests: 0 }, null, 2))

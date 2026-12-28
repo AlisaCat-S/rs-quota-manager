@@ -1,4 +1,4 @@
-//! 固定 v3.33–v3.44 宿主合同，验证 RPC v7 并拒绝未适配的协议代次。
+//! 固定 v3.70.0 宿主合同，验证 RPC v9 并拒绝 RPC v5/v6/v7 旧宿主。
 
 use gateway_plugin_sdk::{MANIFEST_VERSION, Manifest, PROTOCOL_VERSION};
 use serde_json::{Value, json};
@@ -44,21 +44,35 @@ fn assert_host_compatible(version: &str, declaration: &[u8]) {
 }
 
 #[test]
-fn previous_v3_33_0_host_remains_compatible() {
-    assert_eq!(PROTOCOL_VERSION, 7);
-    assert_host_compatible("3.33.0", include_bytes!("fixtures/host-v3.33.0.json"));
+fn latest_v3_70_0_host_is_compatible() {
+    assert_eq!(PROTOCOL_VERSION, 9);
+    assert_host_compatible("3.70.0", include_bytes!("fixtures/host-v3.70.0.json"));
 }
 
 #[test]
-fn previous_v3_34_0_host_remains_compatible() {
-    assert_eq!(PROTOCOL_VERSION, 7);
-    assert_host_compatible("3.34.0", include_bytes!("fixtures/host-v3.34.0.json"));
-}
-
-#[test]
-fn latest_and_intermediate_hosts_are_compatible() {
-    assert_eq!(PROTOCOL_VERSION, 7);
+fn old_rpc_hosts_are_incompatible() {
+    let manifest = Manifest::from_author_slice(include_bytes!("../../plugin.json")).unwrap();
     for (version, declaration) in [
+        (
+            "3.30.2",
+            include_bytes!("fixtures/host-v3.30.2.json").as_slice(),
+        ),
+        (
+            "3.31.1",
+            include_bytes!("fixtures/host-v3.31.1.json").as_slice(),
+        ),
+        (
+            "3.32.0",
+            include_bytes!("fixtures/host-v3.32.0.json").as_slice(),
+        ),
+        (
+            "3.33.0",
+            include_bytes!("fixtures/host-v3.33.0.json").as_slice(),
+        ),
+        (
+            "3.34.0",
+            include_bytes!("fixtures/host-v3.34.0.json").as_slice(),
+        ),
         (
             "3.35.0",
             include_bytes!("fixtures/host-v3.35.0.json").as_slice(),
@@ -139,26 +153,9 @@ fn latest_and_intermediate_hosts_are_compatible() {
             "3.44.0",
             include_bytes!("fixtures/host-v3.44.0.json").as_slice(),
         ),
-    ] {
-        assert_host_compatible(version, declaration);
-    }
-}
-
-#[test]
-fn old_rpc_hosts_are_incompatible() {
-    let manifest = Manifest::from_author_slice(include_bytes!("../../plugin.json")).unwrap();
-    for (version, declaration) in [
         (
-            "3.30.2",
-            include_bytes!("fixtures/host-v3.30.2.json").as_slice(),
-        ),
-        (
-            "3.31.1",
-            include_bytes!("fixtures/host-v3.31.1.json").as_slice(),
-        ),
-        (
-            "3.32.0",
-            include_bytes!("fixtures/host-v3.32.0.json").as_slice(),
+            "3.69.0",
+            include_bytes!("fixtures/host-v3.69.0.json").as_slice(),
         ),
     ] {
         let host: Value = serde_json::from_slice(declaration).unwrap();
@@ -166,13 +163,15 @@ fn old_rpc_hosts_are_incompatible() {
             !host["protocol_versions"]
                 .as_array()
                 .unwrap()
-                .contains(&json!(PROTOCOL_VERSION))
+                .contains(&json!(PROTOCOL_VERSION)),
+            "legacy host {version} must not advertise RPC v{PROTOCOL_VERSION}"
         );
         assert!(
             !manifest
                 .engines
                 .codex_proxy_rs
-                .matches(&version.parse().unwrap())
+                .matches(&version.parse().unwrap()),
+            "legacy host {version} must be excluded by engines range"
         );
     }
 }
@@ -180,19 +179,13 @@ fn old_rpc_hosts_are_incompatible() {
 #[test]
 fn host_range_excludes_unverified_contract_generations() {
     let manifest = Manifest::from_author_slice(include_bytes!("../../plugin.json")).unwrap();
-    for version in [
-        "3.33.0-rc.1",
-        "3.38.1-rc.1",
-        "3.39.1-rc.1",
-        "3.43.0-rc.1",
-        "3.44.0-rc.1",
-        "3.45.0",
-    ] {
+    for version in ["3.69.0", "3.70.0-rc.1", "3.70.0-rc.4", "3.71.0"] {
         assert!(
             !manifest
                 .engines
                 .codex_proxy_rs
-                .matches(&version.parse().unwrap())
+                .matches(&version.parse().unwrap()),
+            "host {version} must be excluded"
         );
     }
 }
